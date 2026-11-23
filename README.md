@@ -236,6 +236,7 @@ defender_severity = "Medium"              # Informational, Low, Medium, High
 defender_recommended_actions = "Block"
 defender_generate_alert = True
 defender_action = "Audit"                 # Warn, Block, Audit, Alert, AlertAndBlock, BlockAndRemediate, Allowed
+defender_action_mapping = {}
 ```
 
 Default values applied to all pushed indicators:
@@ -244,6 +245,22 @@ Default values applied to all pushed indicators:
 - `defender_recommended_actions`: What analysts should do
 - `defender_generate_alert`: Trigger alerts on matches
 - `defender_action`: Enforcement action when indicator is detected
+- `defender_action_mapping`: Override `defender_action` per indicator type. Types that aren't in the mapping use `defender_action`. Leave it empty (or leave it out) to use `defender_action` for everything.
+
+Defender only supports `BlockAndRemediate` for file hashes. To use it for hashes and `Block` for the other types:
+
+```python
+defender_action_mapping = {
+    "FileMd5": "BlockAndRemediate",
+    "FileSha1": "BlockAndRemediate",
+    "FileSha256": "BlockAndRemediate",
+    "IpAddress": "Block",
+    "DomainName": "Block",
+    "Url": "Block",
+}
+```
+
+The keys are the Defender indicator types, matched the same way as in `days_to_expire_mapping`.
 
 ## Performance optimization
 

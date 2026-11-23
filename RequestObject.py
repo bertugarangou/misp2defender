@@ -130,13 +130,19 @@ class RequestObject_Indicator:
         indicatorType = self.mapping.get(self.attr_type)
 
         if indicatorType:
+            # Optional action per indicator type, matched like days_to_expire_mapping
+            action = config.defender_action
+            for el in getattr(config, "defender_action_mapping", {}):
+                if el.strip().lower() in indicatorType.lower():
+                    action = config.defender_action_mapping[el]
+
             indicator_defender = {
                 "indicatorValue": self.value,
                 "indicatorType": indicatorType,
                 "title": self.misp_event.info,
                 "application": config.defender_application,
                 "expirationTime": self.valid_until,
-                "action": config.defender_action,
+                "action": action,
                 "severity": self.threat_level,
                 "recommendedActions": config.defender_recommended_actions,
                 "generateAlert": config.defender_generate_alert,

@@ -73,6 +73,11 @@ defender_severity = "Medium"    # Informational, Low, Medium, and High.
 defender_recommended_actions = "Block" # string
 defender_generate_alert = True         # Trigger alerts on indicator matches
 defender_action  = "Audit" # Warn, Block, Audit, Alert, AlertAndBlock, BlockAndRemediate, and Allowed.
+# Override defender_action per indicator type (empty: defender_action for all types).
+# BlockAndRemediate only works for file hashes, for example:
+# defender_action_mapping = {"FileMd5": "BlockAndRemediate", "FileSha1": "BlockAndRemediate", "FileSha256": "BlockAndRemediate",
+#                            "IpAddress": "Block", "DomainName": "Block", "Url": "Block"}
+defender_action_mapping = {}
 
 check_if_already_in_defender = True   # Fetch existing Defender indicators to skip duplicates
 
