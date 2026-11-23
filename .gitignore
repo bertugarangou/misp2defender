@@ -1,0 +1,6 @@
+venv/
+.venv/
+config.py
+parsed_indicators.json
+*.pyc
+__pycache__/

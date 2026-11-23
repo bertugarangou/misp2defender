@@ -8,6 +8,7 @@ import time
 import logging
 from RequestObject import RequestObject_Event, RequestObject_Indicator
 from constants import *
+from virustotal import VirusTotalChecker, VT_NO_ACTION, VT_REENABLE
 
 if config.misp_verifycert is False:
     import urllib3
@@ -39,6 +40,14 @@ def is_attribute_timestamp_recent(attribute_timestamp, days):
     return attribute_timestamp >= cutoff
 
 
+def attribute_has_tag(element, tags):
+    """
+    Check whether an attribute carries one of the tags (case-insensitive).
+    """
+    tags_lower = [t.lower() for t in tags]
+    return any(tag["name"].lower() in tags_lower for tag in element.get("Tag", []))
+
+
 def push_indicators_post(headers, push_indicator_sentinel):
     request_body = {"Indicators": push_indicator_sentinel}
     resp = requests.post("https://api.securitycenter.microsoft.com/api/indicators/import", headers=headers, json=request_body)
@@ -67,12 +76,24 @@ def get_misp_events_upload_indicators(existing_indicators):
     indicator_count = 0
     ignore_in_otx = 0
     ignore_already_in_defender = 0
+    vt_not_pushed = 0
+    vt_reenabled = 0
     misp_page = 1
-    
-    # Initialize OTX once if AlienVault checking is enabled
+
+    vt_checker = None
+    if getattr(config, "vt_api_key", ""):
+        vt_checker = VirusTotalChecker(misp, logger)
+        logger.info("VirusTotal check enabled{}".format(", dry run: MISP is not updated" if config.dry_run else ""))
+        if config.misp_event_filters.get("enforceWarninglist"):
+            logger.info("enforceWarninglist is set: MISP leaves out warninglist hits, so VirusTotal can't override them")
+
+    exclude_if_in_alienvault = getattr(config, "exclude_if_in_alienvault", False)
+    vt_after_otx = vt_checker is not None and vt_checker.only_after_otx
+
+    # Initialize OTX once if AlienVault checking is enabled, or the VirusTotal check depends on it
     otx = None
     otx_indicator = None
-    if hasattr(config, "exclude_if_in_alienvault") and config.exclude_if_in_alienvault:
+    if exclude_if_in_alienvault or vt_after_otx:
         from OTXv2 import OTXv2, IndicatorTypes
         otx = OTXv2(config.otx_alienvault_api)
         otx_indicator = {
@@ -127,18 +148,21 @@ def get_misp_events_upload_indicators(existing_indicators):
                                 check_for_vetted = True
                                 logger.debug("Event {} {} requires vetted attributes only".format(misp_event.id, misp_event.info))
 
+                    otx_excludes = exclude_if_in_alienvault
+                    if otx_excludes and hasattr(config, "exclude_alienvault_check") and config.exclude_alienvault_check:
+                        if any(tag.lower() in event_tags_lower for tag in config.exclude_alienvault_check):
+                            otx_excludes = False
+                            logger.debug("Event {} {} has tag that excludes AlienVault check".format(misp_event.id, misp_event.info))
+
                     for element in misp_event.flatten_attributes:
                         if "type_attribute" in config.misp_event_filters:
                             if element.get("type", False) not in config.misp_event_filters["type_attribute"]:
                                 logger.debug("Skip indicator because not of accepted type {} {}".format(element["type"], element["value"]))
                                 continue
 
-                        if hasattr(config, "exclude_always_from_defender") and config.exclude_always_from_defender:
-                            attribute_tags_lower = [tag["name"].lower() for tag in element.get("Tag", [])]
-                            exclude_tags_lower = [t.lower() for t in config.exclude_always_from_defender]
-                            if any(tag in exclude_tags_lower for tag in attribute_tags_lower):
-                                logger.debug("Skip indicator because tagged to never be exported to Defender {}".format(element["value"]))
-                                continue
+                        if attribute_has_tag(element, getattr(config, "exclude_always_from_defender", [])):
+                            logger.debug("Skip indicator because tagged to never be exported to Defender {}".format(element["value"]))
+                            continue
 
                         if element["value"] in existing_indicators:
                             logger.debug("Skip indicator because already in Defender {}".format(element["value"]))
@@ -148,7 +172,13 @@ def get_misp_events_upload_indicators(existing_indicators):
                         if element["value"] in indicator_values:
                             logger.debug("Skip indicator because already processed {}".format(element["value"]))
                         else:
-                            if element.get("to_ids", False) and \
+                            vt_applies = vt_checker is not None and vt_checker.available and \
+                                (not vt_checker.vetted_check_only or attribute_has_tag(element, getattr(config, "vetted_attribute_classifier", [])))
+                            # With to_ids off, an attribute is only considered when the warninglist disabled it:
+                            # VirusTotal may then override that decision.
+                            vt_warninglist_candidate = vt_applies and not element.get("to_ids", False) and \
+                                attribute_has_tag(element, [vt_checker.warninglist_disabled_tag])
+                            if (element.get("to_ids", False) or vt_warninglist_candidate) and \
                                         element.get("type", "") in UPLOAD_INDICATOR_MISP_ACCEPTED_TYPES:
                                 misp_indicator = RequestObject_Indicator(element, misp_event, logger)
 
@@ -166,36 +196,27 @@ def get_misp_events_upload_indicators(existing_indicators):
                                         continue
 
                                 if check_for_vetted:
-                                    attribute_tags_lower = [tag["name"].lower() for tag in element.get("Tag", [])]
-                                    vetted_tags_lower = [t.lower() for t in config.vetted_attribute_classifier]
-                                    is_vetted = any(tag in vetted_tags_lower for tag in attribute_tags_lower)
-                                    
-                                    if is_vetted:
+                                    if attribute_has_tag(element, config.vetted_attribute_classifier):
                                         logger.debug("Attribute {} is vetted, will be uploaded".format(misp_indicator.value))
                                     else:
-                                        logger.debug("Attribute {} is not vetted, will be skipped".format(misp_indicator.value))                                        
+                                        logger.debug("Attribute {} is not vetted, will be skipped".format(misp_indicator.value))
                                         skip_indicator = True
 
-                                if not skip_indicator:
-                                    if otx and otx_indicator:
-                                        # Check if we should skip AlienVault check for events with specific tags
-                                        skip_alienvault_check = False
-                                        if hasattr(config, "exclude_alienvault_check") and config.exclude_alienvault_check:
-                                            exclude_alienvault_check_lower = [tag.lower() for tag in config.exclude_alienvault_check]
-                                            if any(tag in exclude_alienvault_check_lower for tag in event_tags_lower):
-                                                skip_alienvault_check = True
-                                                logger.debug("Event {} {} has tag that excludes AlienVault check".format(misp_event.id, misp_event.info))
-                                        
-                                        if not skip_alienvault_check:
-                                            if element["type"] in otx_indicator:
-                                                try:
-                                                  r = otx.get_indicator_details_full(otx_indicator[element["type"]], element["value"])
-                                                  if len(r) > 0:
-                                                      logger.debug("Skip indicator because in OTX {}".format(element["value"]))
-                                                      ignore_in_otx += 1
-                                                      skip_indicator = True
-                                                except Exception as e:
-                                                    logger.debug("OTX for {}: {}".format(element["value"], e))
+                                otx_known = False
+                                if not skip_indicator and otx and element["type"] in otx_indicator:
+                                    # Also look up OTX when only the VirusTotal check needs the answer
+                                    if otx_excludes or (vt_applies and vt_checker.only_after_otx):
+                                        try:
+                                            # The pulse count in the general section tells if OTX knows the indicator.
+                                            # Other sections are slow and are returned even for unknown indicators.
+                                            r = otx.get_indicator_details_by_section(otx_indicator[element["type"]], element["value"], "general")
+                                            otx_known = r.get("pulse_info", {}).get("count", 0) > 0
+                                        except Exception as e:
+                                            logger.debug("OTX for {}: {}".format(element["value"], e))
+                                    if otx_known and otx_excludes:
+                                        logger.debug("Skip indicator because in OTX {}".format(element["value"]))
+                                        ignore_in_otx += 1
+                                        skip_indicator = True
 
                                 if not skip_indicator:
                                     if misp_indicator.valid_until:
@@ -210,6 +231,30 @@ def get_misp_events_upload_indicators(existing_indicators):
                                         if vu_dt <= datetime.datetime.now(datetime.timezone.utc):
                                             logger.debug("Skip indicator because valid_until is in the past: {} {}".format(misp_indicator.valid_until, element["value"]))
                                             continue
+
+                                    push_indicator = element.get("to_ids", False)
+                                    vt_verdict = None
+                                    if vt_applies and vt_checker.only_after_otx and otx_known:
+                                        logger.debug("VirusTotal not checked for {}: known in OTX".format(element["value"]))
+                                    elif vt_applies:
+                                        vt_verdict = vt_checker.check(element)
+                                    elif vt_checker and vt_checker.available:
+                                        logger.debug("VirusTotal not checked for {}: attribute is not vetted".format(element["value"]))
+                                    if vt_verdict:
+                                        logger.debug("VirusTotal for {}: {}".format(element["value"], vt_verdict.reason))
+                                    if vt_verdict and vt_verdict.action != VT_NO_ACTION:
+                                        push_indicator = vt_verdict.action == VT_REENABLE
+                                        if push_indicator:
+                                            vt_reenabled += 1
+                                        else:
+                                            vt_not_pushed += 1
+                                        logger.info("{} to_ids for {} in event {} because of VirusTotal: {}".format(
+                                            "Enable" if push_indicator else "Disable", element["value"], misp_event.id, vt_verdict.reason))
+                                        if not config.dry_run:
+                                            vt_checker.update_misp(element, vt_verdict)
+                                    if not push_indicator:
+                                        continue
+
                                     if misp_indicator.value != "":
                                         indicator_get_defender = misp_indicator.get_defender()
                                         if indicator_get_defender:
@@ -251,6 +296,8 @@ def get_misp_events_upload_indicators(existing_indicators):
             remaining_misp_pages = False
             logger.error("Error when processing data from MISP {} - {} - {}".format(e, sys.exc_info()[2].tb_lineno, sys.exc_info()[1]))
 
+    if vt_checker:
+        logger.info("VirusTotal: skipped {} because clean, pushed {} despite a warninglist match".format(vt_not_pushed, vt_reenabled))
     return indicator_count, ignore_already_in_defender, ignore_in_otx
 
 def write_parsed_indicators(parsed_indicators):

@@ -18,7 +18,7 @@ misp_verifycert = False      # Set to True when MISP uses a valid SSL cert
 misp_event_filters = {
     'published': True,
     'tags': ["workflow:state=\"complete\""],
-    'enforceWarninglist': True,
+    'enforceWarninglist': True,   # Set to False to let the VirusTotal check override warninglist hits
     'publish_timestamp': '2d',
 }
 misp_event_limit_per_page = 100   # Pagination size when fetching events
@@ -32,6 +32,22 @@ misp_flatten_attributes = True   # Process object attributes as individual indic
 exclude_if_in_alienvault = False   # Skip indicators already known in AlienVault OTX
 exclude_alienvault_check = []      # Event tags that bypass the OTX check
 otx_alienvault_api = ""            # OTX API key (required when the OTX check is enabled)
+
+# VirusTotal check (enabled when vt_api_key is set). Changes to_ids and tags in MISP,
+# so misp_key needs write access. Nothing is changed in MISP during a dry_run.
+vt_api_key = ""                    # VirusTotal API key (empty disables the check)
+vt_url = "https://www.virustotal.com/api/v3"
+vt_vetted_check_only = False       # Only check vetted attributes (see vetted_attribute_classifier)
+vt_only_after_otx = False          # Only check attributes not known in OTX (needs otx_alienvault_api)
+vt_new_indicator_days = 3          # No action if VirusTotal first saw the indicator this many days ago or less
+vt_new_indicator_threshold = 90    # % of engines that must report clean to disable to_ids
+vt_malicious_threshold = 20        # % of engines that must report malicious to override a warninglist disable (to_ids is then never disabled)
+vt_requests_per_minute = 4         # 4 for a public API key, 0 = no limit
+vt_warninglist_disabled_tag = "curation:curated=\"disable_ids_warninglist\""   # Marks an attribute disabled by the warninglist
+vt_warninglist_remove_tags = ["curation:curated=\"disable_ids_warninglist\"", "workflow:todo=\"review-for-false-positive\""]   # Removed when VirusTotal overrides the warninglist
+vt_safe_tag = "curation:curated=\"disable_because_virustotal_safe\""            # Added when to_ids is disabled because engines report clean
+vt_gsb_clean_tag = "curation:curated=\"google_safe_browsing_clean\""            # Added when to_ids is disabled because Google Safe Browsing reports clean
+vt_malicious_tag = "curation:curated=\"keep_ids_because_virustotal_malicious\"" # Added when VirusTotal overrides the warninglist
 
 write_parsed_eventid = True        # Log each processed event id
 write_parsed_indicators = True     # Write parsed indicators to a JSON file for review
